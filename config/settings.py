@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     db_user: str = "kcp"
     db_password: str = "kcp"
     db_name: str = "kcp"
+    db_pool_size: int = Field(default=5, gt=0)
+    db_max_overflow: int = Field(default=5, ge=0)
+    db_pool_recycle_seconds: int = 1800
+    db_pool_timeout_seconds: int = 30
+    db_statement_timeout_ms: int = 30000
 
     def ensure_dirs(self) -> None:
         for directory in (self.raw_data_dir, self.staging_data_dir, self.curated_data_dir):

@@ -57,3 +57,16 @@ This log records baseline evidence, implementation changes, and residual risks i
 - Full suite: `.venv/bin/pytest -q` reported 37 passed and 1 failed. The sole failure remains the pre-existing stale-CPI SLA assertion documented above.
 - Airflow was not installed in `.venv`; the DAG module passes Python syntax compilation, but its runtime task graph could not be imported/tested here.
 - **Residual risk:** CSV responses remain streaming and uncached; their response/ETag behavior is part of the later CSV/API product-quality work item. Cache invalidation now depends on Airflow completing the post-dbt version-bump task.
+
+## Work item 4.3 — Database engine lifecycle
+
+**Date:** 27 November 2026
+**Status:** Implemented and verified.
+
+- Red evidence: before the fix, 50 uncached API requests created 50 SQLAlchemy engines; a separate startup assertion also confirmed the API did not initialize an engine through a lifespan.
+- The FastAPI lifespan now creates one API-specific engine, injects it through `get_api_engine`, and disposes it at shutdown. The pipeline has a separate cached default engine and disposes cached pipeline engines at process exit. PostgreSQL engine creation sets pool size, overflow, recycle, timeout, statement timeout, and application name explicitly; SQLite test engines retain compatible defaults.
+- Added pool and statement-timeout settings to `config/settings.py` and `.env.example`.
+- `.venv/bin/pytest -q tests/integration/test_api_engine_lifecycle.py`: passed (1 passed), including 50 uncached PostgreSQL-backed requests, one engine created at startup, bounded pool configuration, PostgreSQL connection settings, pipeline engine reuse, and pool disposal at shutdown.
+- API integration clients were updated to enter the lifespan context. Combined API/cache/pagination/schema/loader checks passed (16 passed). Full suite: 38 passed and the same unrelated stale-CPI SLA assertion failed.
+- `.venv/bin/ruff check src/knbs_cbk_pipeline/api/database.py src/knbs_cbk_pipeline/api/app.py tests/integration/test_api_engine_lifecycle.py config/settings.py --output-format concise`: passed. `py_compile` and `git diff --check`: passed.
+- **Residual risk:** The process-exit hook for pipeline engines is registered but not directly exercised by a subprocess test. Existing pipeline callers still use the cached default URL; explicit database URLs remain uncached to preserve isolated test/database behavior.

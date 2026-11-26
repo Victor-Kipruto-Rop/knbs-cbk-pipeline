@@ -53,10 +53,11 @@ def test_indicators_api_reads_dbt_marts_schema() -> None:
         )
 
     try:
-        response = TestClient(app).get(
-            "/indicators/top",
-            params={"indicator_code": indicator_code},
-        )
+        with TestClient(app) as client:
+            response = client.get(
+                "/indicators/top",
+                params={"indicator_code": indicator_code},
+            )
 
         assert response.status_code == 200
         assert response.json()["items"] == [

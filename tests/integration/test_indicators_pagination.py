@@ -82,70 +82,70 @@ def test_cursor_pagination_walks_all_matching_postgres_rows(page_size: int) -> N
         )
 
     try:
-        client = TestClient(app)
-        cursor = None
-        actual = []
-        page_count = 0
+        with TestClient(app) as client:
+            cursor = None
+            actual = []
+            page_count = 0
 
-        while True:
-            params = {
-                "indicator_code": indicator_codes,
-                "page_size": page_size,
-            }
-            if cursor is not None:
-                params["cursor"] = cursor
+            while True:
+                params = {
+                    "indicator_code": indicator_codes,
+                    "page_size": page_size,
+                }
+                if cursor is not None:
+                    params["cursor"] = cursor
 
-            response = client.get("/indicators/top", params=params)
-            assert response.status_code == 200
-            body = response.json()
-            actual.extend(
-                (item["period_date"], item["indicator_code"], item["source_id"])
-                for item in body["items"]
+                response = client.get("/indicators/top", params=params)
+                assert response.status_code == 200
+                body = response.json()
+                actual.extend(
+                    (item["period_date"], item["indicator_code"], item["source_id"])
+                    for item in body["items"]
+                )
+                page_count += 1
+
+                if not body["meta"]["has_more"]:
+                    break
+
+                cursor = body["meta"]["next_cursor"]
+                assert cursor
+                assert page_count <= len(rows)
+
+                if page_count == 1:
+                    mismatched_filter = client.get(
+                        "/indicators/top",
+                        params={
+                            "indicator_code": f"{prefix}_different",
+                            "page_size": page_size,
+                            "cursor": cursor,
+                        },
+                    )
+                    assert mismatched_filter.status_code == 400
+                    assert mismatched_filter.headers["content-type"].startswith(
+                        "application/problem+json"
+                    )
+
+                    mismatched_page_size = client.get(
+                        "/indicators/top",
+                        params={
+                            "indicator_code": indicator_codes,
+                            "page_size": page_size + 1 if page_size < 100 else 99,
+                            "cursor": cursor,
+                        },
+                    )
+                    assert mismatched_page_size.status_code == 400
+                    assert mismatched_page_size.headers["content-type"].startswith(
+                        "application/problem+json"
+                    )
+
+            expected = sorted(
+                (
+                    (row["period_date"].isoformat(), row["indicator_code"], row["source_id"])
+                    for row in rows
+                ),
+                reverse=True,
             )
-            page_count += 1
-
-            if not body["meta"]["has_more"]:
-                break
-
-            cursor = body["meta"]["next_cursor"]
-            assert cursor
-            assert page_count <= len(rows)
-
-            if page_count == 1:
-                mismatched_filter = client.get(
-                    "/indicators/top",
-                    params={
-                        "indicator_code": f"{prefix}_different",
-                        "page_size": page_size,
-                        "cursor": cursor,
-                    },
-                )
-                assert mismatched_filter.status_code == 400
-                assert mismatched_filter.headers["content-type"].startswith(
-                    "application/problem+json"
-                )
-
-                mismatched_page_size = client.get(
-                    "/indicators/top",
-                    params={
-                        "indicator_code": indicator_codes,
-                        "page_size": page_size + 1 if page_size < 100 else 99,
-                        "cursor": cursor,
-                    },
-                )
-                assert mismatched_page_size.status_code == 400
-                assert mismatched_page_size.headers["content-type"].startswith(
-                    "application/problem+json"
-                )
-
-        expected = sorted(
-            (
-                (row["period_date"].isoformat(), row["indicator_code"], row["source_id"])
-                for row in rows
-            ),
-            reverse=True,
-        )
-        assert actual == expected
+            assert actual == expected
     finally:
         with engine.begin() as connection:
             connection.execute(
@@ -169,7 +169,8 @@ def test_cursor_pagination_walks_all_matching_postgres_rows(page_size: int) -> N
 def test_invalid_query_returns_problem_detail(
     params: dict[str, str], detail_fragment: str
 ) -> None:
-    response = TestClient(app).get("/indicators/top", params=params)
+    with TestClient(app) as client:
+        response = client.get("/indicators/top", params=params)
 
     assert response.status_code == 400
     assert response.headers["content-type"].startswith("application/problem+json")
@@ -191,7 +192,8 @@ def test_expired_cursor_returns_problem_detail() -> None:
         ttl=-1,
     )
 
-    response = TestClient(app).get("/indicators/top", params={"cursor": cursor})
+    with TestClient(app) as client:
+        response = client.get("/indicators/top", params={"cursor": cursor})
 
     assert response.status_code == 400
     assert response.headers["content-type"].startswith("application/problem+json")

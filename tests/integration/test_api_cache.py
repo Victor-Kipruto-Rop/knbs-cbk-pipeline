@@ -9,7 +9,6 @@ from sqlalchemy import text
 
 from knbs_cbk_pipeline.api import cache
 from knbs_cbk_pipeline.api.app import app
-from knbs_cbk_pipeline.api.routers import indicators
 from knbs_cbk_pipeline.warehouse.loaders.postgres_loader import get_engine
 
 
@@ -92,72 +91,77 @@ def test_cache_does_not_mix_page_one_and_page_two(monkeypatch) -> None:
         )
 
     try:
-        client = TestClient(app)
-        params = {"indicator_code": indicator_code, "page_size": 1}
+        with TestClient(app) as client:
+            params = {"indicator_code": indicator_code, "page_size": 1}
+            api_engine = app.state.db_engine
 
-        page_one = client.get("/indicators/top", params={**params, "page": 1})
-        page_two = client.get("/indicators/top", params={**params, "page": 2})
+            page_one = client.get("/indicators/top", params={**params, "page": 1})
+            page_two = client.get("/indicators/top", params={**params, "page": 2})
 
-        assert page_one.status_code == 200
-        assert page_two.status_code == 200
-        assert page_one.json()["items"][0]["period_date"] == "2026-02-02"
-        assert page_two.json()["items"][0]["period_date"] == "2026-02-01"
-        etag = page_one.headers["etag"]
-        assert etag.startswith('"') and etag.endswith('"')
-        assert page_one.headers["cache-control"].startswith("private, max-age=")
-        assert page_one.headers["vary"] == "Authorization, X-API-Key"
-        assert set(redis_store.ttls.values()) == {cache.CACHE_TTL_SECONDS}
+            assert page_one.status_code == 200
+            assert page_two.status_code == 200
+            assert page_one.json()["items"][0]["period_date"] == "2026-02-02"
+            assert page_two.json()["items"][0]["period_date"] == "2026-02-01"
+            etag = page_one.headers["etag"]
+            assert etag.startswith('"') and etag.endswith('"')
+            assert page_one.headers["cache-control"].startswith("private, max-age=")
+            assert page_one.headers["vary"] == "Authorization, X-API-Key"
+            assert set(redis_store.ttls.values()) == {cache.CACHE_TTL_SECONDS}
 
-        hit_304 = client.get(
-            "/indicators/top",
-            params={**params, "page": 1},
-            headers={"If-None-Match": f'"different", W/{etag}'},
-        )
-        assert hit_304.status_code == 304
-        assert hit_304.headers["etag"] == etag
-        assert hit_304.headers["cache-control"].startswith("private, max-age=")
-        assert hit_304.headers["vary"] == "Authorization, X-API-Key"
-
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    """
-                    UPDATE marts.fct_economic_indicators
-                    SET value = 99
-                    WHERE indicator_code = :code AND period_date = '2026-02-02'
-                    """
-                ),
-                {"code": indicator_code},
+            hit_304 = client.get(
+                "/indicators/top",
+                params={**params, "page": 1},
+                headers={"If-None-Match": f'"different", W/{etag}'},
             )
-        assert cache.bump_data_version() == 1
-        versioned_page_one = client.get("/indicators/top", params={**params, "page": 1})
-        assert versioned_page_one.json()["items"][0]["value"] == 99
+            assert hit_304.status_code == 304
+            assert hit_304.headers["etag"] == etag
+            assert hit_304.headers["cache-control"].startswith("private, max-age=")
+            assert hit_304.headers["vary"] == "Authorization, X-API-Key"
 
-        redis_store.values = {
-            key: value
-            for key, value in redis_store.values.items()
-            if not key.startswith("indicators:cache:")
-        }
-        miss_304 = client.get(
-            "/indicators/top",
-            params={**params, "page": 1},
-            headers={"If-None-Match": "*"},
-        )
-        assert miss_304.status_code == 304
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        """
+                        UPDATE marts.fct_economic_indicators
+                        SET value = 99
+                        WHERE indicator_code = :code AND period_date = '2026-02-02'
+                        """
+                    ),
+                    {"code": indicator_code},
+                )
+            assert cache.bump_data_version() == 1
+            versioned_page_one = client.get("/indicators/top", params={**params, "page": 1})
+            assert versioned_page_one.json()["items"][0]["value"] == 99
 
-        monkeypatch.setattr(cache, "_redis", UnavailableRedis())
-        redis_down_response = client.get("/indicators/top", params={**params, "page": 1})
-        assert redis_down_response.status_code == 200
-        assert redis_down_response.json()["items"][0]["value"] == 99
-        monkeypatch.setattr(cache, "_redis", redis_store)
+            redis_store.values = {
+                key: value
+                for key, value in redis_store.values.items()
+                if not key.startswith("indicators:cache:")
+            }
+            miss_304 = client.get(
+                "/indicators/top",
+                params={**params, "page": 1},
+                headers={"If-None-Match": "*"},
+            )
+            assert miss_304.status_code == 304
 
-        def unexpected_database_access():
-            pytest.fail("cache hit should not touch the database")
+            monkeypatch.setattr(cache, "_redis", UnavailableRedis())
+            redis_down_response = client.get("/indicators/top", params={**params, "page": 1})
+            assert redis_down_response.status_code == 200
+            assert redis_down_response.json()["items"][0]["value"] == 99
+            monkeypatch.setattr(cache, "_redis", redis_store)
 
-        monkeypatch.setattr(indicators, "get_engine", unexpected_database_access)
-        cached_page_one = client.get("/indicators/top", params={**params, "page": 1})
-        assert cached_page_one.status_code == 200
-        assert cached_page_one.json() == versioned_page_one.json()
+            def unexpected_database_access(*args, **kwargs):
+                pytest.fail("cache hit should not touch the database")
+
+            with monkeypatch.context() as context:
+                context.setattr(api_engine, "connect", unexpected_database_access)
+                cached_page_one = client.get(
+                    "/indicators/top",
+                    params={**params, "page": 1},
+                )
+            assert cached_page_one.status_code == 200
+            assert cached_page_one.json() == versioned_page_one.json()
     finally:
         with engine.begin() as connection:
             connection.execute(

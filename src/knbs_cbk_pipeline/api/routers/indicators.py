@@ -15,13 +15,13 @@ from knbs_cbk_pipeline.api.cache import (
     make_cache_key,
 )
 from knbs_cbk_pipeline.api.auth import get_api_key
+from knbs_cbk_pipeline.api.database import get_api_engine
 from fastapi import Depends
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import text, bindparam
+from sqlalchemy import Engine, text, bindparam
 import hashlib
 
-from knbs_cbk_pipeline.warehouse.loaders.postgres_loader import get_engine
 from knbs_cbk_pipeline.api.schemas import PaginatedIndicators
 import base64
 import json
@@ -105,6 +105,7 @@ def _cache_headers(etag: str, cache_status: str) -> dict[str, str]:
 def top_indicators(
     request: Request,
     response: Response,
+    engine: Engine = Depends(get_api_engine),
     indicator_code: List[str] | None = Query(None),
     source_id: List[str] | None = Query(None),
     indicator_name: str | None = Query(None),
@@ -246,8 +247,6 @@ def top_indicators(
             return Response(status_code=304, headers=headers)
         response.headers.update(headers)
         return json.loads(cached)
-
-    engine = get_engine()
 
     where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
 
