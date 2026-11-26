@@ -85,7 +85,7 @@ def top_indicators(
 
     base_sql = (
         "SELECT indicator_code, indicator_name, period_date, value, unit, source_id "
-        "FROM marts_marts.fct_economic_indicators"
+        "FROM marts.fct_economic_indicators"
     )
 
     conditions: List[str] = []
@@ -158,7 +158,7 @@ def top_indicators(
         sql = sql.bindparams(*bindparams_list)
 
     # compute total count matching filters for pagination metadata
-    count_sql = text("SELECT COUNT(*) AS total FROM marts_marts.fct_economic_indicators" + where_sql)
+    count_sql = text("SELECT COUNT(*) AS total FROM marts.fct_economic_indicators" + where_sql)
     if bindparams_list:
         count_sql = count_sql.bindparams(*bindparams_list)
 
