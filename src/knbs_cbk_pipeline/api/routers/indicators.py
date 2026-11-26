@@ -6,7 +6,14 @@ import io
 import datetime as dt
 
 from knbs_cbk_pipeline.api.utils.cursors import encode_cursor, decode_cursor, InvalidCursor
-from knbs_cbk_pipeline.api.cache import compute_etag, cache_get, cache_set, make_cache_key
+from knbs_cbk_pipeline.api.cache import (
+    CACHE_TTL_SECONDS,
+    cache_get,
+    cache_set,
+    compute_etag,
+    get_data_version,
+    make_cache_key,
+)
 from knbs_cbk_pipeline.api.auth import get_api_key
 from fastapi import Depends
 from fastapi import APIRouter, Query, Request, Response
@@ -34,6 +41,29 @@ def _problem_response(detail: str) -> JSONResponse:
             "detail": detail,
         },
     )
+
+
+def _etag_matches(header: str | None, etag: str) -> bool:
+    if not header:
+        return False
+    for candidate in header.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
+
+
+def _cache_headers(etag: str, cache_status: str) -> dict[str, str]:
+    return {
+        "ETag": etag,
+        "Cache-Control": f"private, max-age={CACHE_TTL_SECONDS}",
+        "Vary": "Authorization, X-API-Key",
+        "X-Cache": cache_status,
+    }
 
 
 @router.get(
@@ -189,6 +219,34 @@ def top_indicators(
         except (InvalidCursor, KeyError, TypeError, ValueError) as exc:
             return _problem_response(f"Invalid cursor: {exc}")
 
+    cache_query = {
+        "api_version": request.app.version,
+        "path": request.url.path,
+        "filters": cursor_filters,
+        "order": ["period_date desc", "indicator_code desc", "source_id desc"],
+        "page": page if cursor is None else None,
+        "cursor": cursor,
+        "page_size": page_size,
+        "format": normalized_format,
+    }
+    data_version = get_data_version()
+    cache_key = (
+        make_cache_key({**cache_query, "data_version": data_version})
+        if data_version is not None
+        else None
+    )
+    cached = cache_get(cache_key) if cache_key is not None else None
+    if cached:
+        if isinstance(cached, bytes):
+            cached = cached.decode()
+        cached_body = json.loads(cached)
+        etag = compute_etag(cached_body["items"], cached_body["meta"])
+        headers = _cache_headers(etag, "HIT")
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=headers)
+        response.headers.update(headers)
+        return json.loads(cached)
+
     engine = get_engine()
 
     where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
@@ -222,29 +280,6 @@ def top_indicators(
         "prev_cursor": None,
         "has_more": False,
     }
-
-    # Attempt to serve from cache (keyed by filters+cursor+page_size+format)
-    filters = {
-        "indicator_code": indicator_code,
-        "source_id": source_id,
-        "indicator_name": indicator_name,
-        "start_date": start_date,
-        "end_date": end_date,
-    }
-    cache_key = make_cache_key(filters, cursor, page_size, format)
-    cached = cache_get(cache_key)
-    incoming = request.headers.get("if-none-match")
-    if cached:
-        # cached is bytes from redis; ensure str
-        if isinstance(cached, bytes):
-            cached = cached.decode()
-        # compute etag from cached payload
-        etag = hashlib.sha256(cached.encode()).hexdigest()
-        if incoming and incoming == etag:
-            return Response(status_code=304)
-        response.headers["ETag"] = etag
-        response.headers["X-Cache"] = "HIT"
-        return json.loads(cached)
 
     # compute next/prev cursors based on last/first item
     next_cursor = None
@@ -321,13 +356,13 @@ def top_indicators(
 
     body = {"meta": meta, "items": results}
     body_str = json.dumps(body, default=str)
-    etag = hashlib.sha256(body_str.encode()).hexdigest()
-    response.headers["ETag"] = etag
-    response.headers["X-Cache"] = "MISS"
-    try:
-        cache_set(cache_key, body_str, ttl=300)
-        cache_set(f"indicators:etag:{etag}", body_str, ttl=300)
-    except Exception:
-        pass
+    etag = compute_etag(results, meta)
+    headers = _cache_headers(etag, "MISS")
+    response.headers.update(headers)
+    if cache_key is not None:
+        cache_set(cache_key, body_str)
+
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
 
     return body

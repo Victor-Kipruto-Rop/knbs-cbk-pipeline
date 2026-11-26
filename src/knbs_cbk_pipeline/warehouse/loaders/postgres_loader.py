@@ -94,10 +94,4 @@ def upsert_indicators(df: pd.DataFrame, engine: Engine) -> int:
         conn.execute(stmt)
 
     log.info("loader.upserted", rows=len(rows), revisions=len(revisions), dialect=dialect_name)
-    try:
-        from knbs_cbk_pipeline.api.cache import delete_prefix_limited
-        delete_prefix_limited("indicators:etag:", 500)
-        delete_prefix_limited("indicators:cache:", 500)
-    except Exception:
-        log.exception("loader.cache_invalidation_failed")
     return len(rows)

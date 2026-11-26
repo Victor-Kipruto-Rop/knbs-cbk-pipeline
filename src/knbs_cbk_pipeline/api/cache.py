@@ -2,163 +2,73 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-from typing import Any, Optional
+from typing import Any
 
-REDIS_URL = os.getenv("KCP_REDIS_URL")
+import redis
+import structlog
 
-_redis = None
-if REDIS_URL:
-    try:
-        import redis
+from config.settings import settings
 
-        _redis = redis.from_url(REDIS_URL)
-    except Exception:
-        _redis = None
+REDIS_URL = settings.redis_url
+CACHE_TTL_SECONDS = settings.cache_ttl
+DATA_VERSION_KEY = "indicators:data_version"
+
+_redis = redis.from_url(REDIS_URL) if REDIS_URL else None
+log = structlog.get_logger(__name__)
 
 
 def compute_etag(items: Any, meta: Any) -> str:
     payload = json.dumps({"meta": meta, "items": items}, sort_keys=True, default=str)
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return f'"{hashlib.sha256(payload.encode()).hexdigest()}"'
 
 
-def cache_get(key: str) -> Optional[str]:
+def cache_get(key: str) -> str | bytes | None:
     if not _redis:
         return None
     try:
         return _redis.get(key)
-    except Exception:
+    except redis.RedisError:
+        log.warning("cache.redis_unavailable", operation="get", exc_info=True)
         return None
 
 
-def cache_set(key: str, value: str, ttl: int = 300) -> None:
+def cache_set(key: str, value: str, ttl: int | None = None) -> None:
     if not _redis:
         return
     try:
-        _redis.set(key, value, ex=ttl)
-        try:
-            # track cache keys for efficient invalidation
-            _redis.sadd("indicators:keys", key)
-        except Exception:
-            pass
-    except Exception:
-        return
+        _redis.set(key, value, ex=CACHE_TTL_SECONDS if ttl is None else ttl)
+    except redis.RedisError:
+        log.warning("cache.redis_unavailable", operation="set", exc_info=True)
 
 
-def delete_prefix(prefix: str) -> int:
-    """Delete keys matching prefix. Returns number of deleted keys."""
+def get_data_version() -> str | None:
     if not _redis:
-        return 0
+        return None
     try:
-        # Try to use a Lua script for atomic, fast deletion using the tracked set.
-        lua = """
-        local members = redis.call('SMEMBERS', 'indicators:keys')
-        local p = ARGV[1]
-        local count = 0
-        for i=1,#members do
-            local k = members[i]
-            if string.sub(k,1,string.len(p)) == p then
-                redis.call('DEL', k)
-                redis.call('SREM', 'indicators:keys', k)
-                count = count + 1
-            end
-        end
-        return count
-        """
-        try:
-            # redis-py eval signature: eval(script, numkeys, *keys_and_args)
-            res = _redis.eval(lua, 0, prefix)
-            if isinstance(res, int):
-                return res
-        except Exception:
-            # fall back to Python set-scan deletion if eval not allowed
-            pass
-
-        count = 0
-        # Use the tracked set for deterministic deletion of known cache keys
-        members = _redis.smembers("indicators:keys") or set()
-        for k in list(members):
-            try:
-                # redis returns bytes; normalize
-                if isinstance(k, bytes):
-                    ks = k.decode()
-                else:
-                    ks = k
-                if ks.startswith(prefix):
-                    _redis.delete(ks)
-                    _redis.srem("indicators:keys", ks)
-                    count += 1
-            except Exception:
-                continue
-        return count
-    except Exception:
-        return 0
+        version = _redis.get(DATA_VERSION_KEY)
+    except redis.RedisError:
+        log.warning("cache.redis_unavailable", operation="get_data_version", exc_info=True)
+        return None
+    if version is None:
+        return "0"
+    if isinstance(version, bytes):
+        return version.decode("ascii")
+    return str(version)
 
 
-def delete_prefix_limited(prefix: str, limit: int) -> tuple[int, int]:
-    """Delete up to `limit` keys matching prefix. Returns (deleted_count, remaining_count).
-
-    Uses a Lua script to perform deletions server-side for efficiency.
-    """
+def bump_data_version() -> int:
     if not _redis:
-        return (0, 0)
+        raise RuntimeError("Redis is required to bump the indicator data version")
     try:
-        lua = """
-        local members = redis.call('SMEMBERS', 'indicators:keys')
-        local p = ARGV[1]
-        local lim = tonumber(ARGV[2])
-        local deleted = 0
-        local remaining = 0
-        for i=1,#members do
-            local k = members[i]
-            if string.sub(k,1,string.len(p)) == p then
-                if deleted < lim then
-                    redis.call('DEL', k)
-                    redis.call('SREM', 'indicators:keys', k)
-                    deleted = deleted + 1
-                else
-                    remaining = remaining + 1
-                end
-            end
-        end
-        return {deleted, remaining}
-        """
-        try:
-            res = _redis.eval(lua, 0, prefix, limit)
-            # redis-py may return a list of integers
-            if isinstance(res, (list, tuple)) and len(res) == 2:
-                return (int(res[0]), int(res[1]))
-        except Exception:
-            pass
-
-        # fallback to non-atomic python loop (should rarely be used)
-        deleted = 0
-        remaining = 0
-        members = _redis.smembers("indicators:keys") or set()
-        for k in list(members):
-            try:
-                if isinstance(k, bytes):
-                    ks = k.decode()
-                else:
-                    ks = k
-                if ks.startswith(prefix):
-                    if deleted < limit:
-                        _redis.delete(ks)
-                        _redis.srem("indicators:keys", ks)
-                        deleted += 1
-                    else:
-                        remaining += 1
-            except Exception:
-                continue
-        return (deleted, remaining)
-    except Exception:
-        return (0, 0)
+        return int(_redis.incr(DATA_VERSION_KEY))
+    except redis.RedisError:
+        log.exception("cache.data_version_bump_failed")
+        raise
 
 
-def make_cache_key(filters: dict, cursor: Optional[str], page_size: int, fmt: str) -> str:
-    """Create a deterministic cache key for a query given filters, cursor, page_size and format."""
-    key_obj = {"f": filters or {}, "c": cursor, "ps": page_size, "fmt": fmt}
-    payload = json.dumps(key_obj, sort_keys=True, default=str)
+def make_cache_key(query: dict[str, Any]) -> str:
+    """Create a deterministic cache key from the complete normalized API query."""
+    payload = json.dumps(query, sort_keys=True, separators=(",", ":"), default=str)
     return "indicators:cache:" + hashlib.sha256(payload.encode()).hexdigest()
 
 

@@ -42,3 +42,18 @@ This log records baseline evidence, implementation changes, and residual risks i
 - Full suite: `.venv/bin/pytest -q` reported 36 passed and 1 failed. The sole failure is the existing `test_stale_and_failed_source_triggers_alerts`, which expects a 10-day-old CPI period to be stale despite the configured 720-hour SLA; unrelated to this work item.
 - `.venv/bin/ruff check tests/integration/test_indicators_pagination.py`: passed after replacing `timezone.utc` with `datetime.UTC`. Ruff on the existing API router still reports pre-existing findings; no full-module cleanup was included in this work item.
 - **Residual risk:** Pagination remains coupled to the existing count query and cache lookup order; these are addressed in work item 4.2, not this change.
+
+## Work item 4.2 — Cache correctness and invalidation
+
+**Date:** 27 November 2026
+**Status:** Implemented; runtime DAG import remains unverified because Airflow is not installed in the development environment.
+
+- Red/green evidence: the cache regression initially returned page 1's `2026-02-02` row for a page-2 request whose expected row was `2026-02-01`. The same test also failed when a repeated cached request was prevented from opening a database connection, confirming the lookup previously occurred too late.
+- Cache keys now include normalized filters, ordering, page or cursor, page size, format, request path, FastAPI application version, and Redis data-version token. Cache lookup occurs before engine creation and count/data SQL. Redis `indicators:data_version` increments after successful `dbt build`; the loader no longer imports API code or invalidates cache entries. Prefix scans and the drain script were removed.
+- Strong quoted ETags now support comma-separated values, weak validators, and `*` on cache hits and misses. Responses include `Cache-Control` and `Vary`; cache TTL is validated/configurable through `KCP_CACHE_TTL` and documented in `.env.example`.
+- Redis read/cache failures are logged and bypass caching so the API serves from PostgreSQL; data-version bump failures are surfaced to the Airflow task. Tests exercise cache-page isolation, early cache hits, 304 responses on hit/miss, version bump invalidation, configurable TTL application, and Redis outage fallback.
+- `.venv/bin/pytest -q tests/integration/test_api_cache.py tests/integration/test_indicators_pagination.py tests/integration/test_api_postgres_schema.py tests/unit/test_loader.py tests/unit/test_loader_revision_history.py`: 15 passed.
+- `.venv/bin/ruff check src/knbs_cbk_pipeline/api/cache.py tests/integration/test_api_cache.py config/settings.py --output-format concise`: passed. `py_compile` and `git diff --check`: passed.
+- Full suite: `.venv/bin/pytest -q` reported 37 passed and 1 failed. The sole failure remains the pre-existing stale-CPI SLA assertion documented above.
+- Airflow was not installed in `.venv`; the DAG module passes Python syntax compilation, but its runtime task graph could not be imported/tested here.
+- **Residual risk:** CSV responses remain streaming and uncached; their response/ETag behavior is part of the later CSV/API product-quality work item. Cache invalidation now depends on Airflow completing the post-dbt version-bump task.

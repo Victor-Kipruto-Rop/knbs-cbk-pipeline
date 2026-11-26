@@ -1,6 +1,7 @@
 """Central, environment-driven configuration for local, CI and production runs."""
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,7 @@ class Settings(BaseSettings):
     max_download_bytes: int = 50 * 1024 * 1024
     user_agent: str = "knbs-cbk-pipeline/0.2 (+https://github.com/Victor-Kipruto-Rop)"
     redis_url: str | None = None
+    cache_ttl: int = Field(default=300, gt=0)
     alert_webhook_url: str | None = None
     freshness_sla_hours: int = 48
     db_host: str = "localhost"
