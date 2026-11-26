@@ -10,7 +10,7 @@ from knbs_cbk_pipeline.api.cache import compute_etag, cache_get, cache_set, make
 from knbs_cbk_pipeline.api.auth import get_api_key
 from fastapi import Depends
 from fastapi import APIRouter, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import text, bindparam
 import hashlib
 
@@ -21,6 +21,19 @@ import json
 
 
 router = APIRouter(prefix="/indicators", tags=["indicators"])
+
+
+def _problem_response(detail: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        media_type="application/problem+json",
+        content={
+            "type": "about:blank",
+            "title": "Bad Request",
+            "status": 400,
+            "detail": detail,
+        },
+    )
 
 
 @router.get(
@@ -62,7 +75,6 @@ router = APIRouter(prefix="/indicators", tags=["indicators"])
 def top_indicators(
     request: Request,
     response: Response,
-    limit: int = Query(20, ge=1, le=100),
     indicator_code: List[str] | None = Query(None),
     source_id: List[str] | None = Query(None),
     indicator_name: str | None = Query(None),
@@ -72,7 +84,7 @@ def top_indicators(
     page_size: int = Query(20, ge=1, le=100),
     cursor: str | None = Query(None),
     format: str = Query("json"),
-) -> PaginatedIndicators | StreamingResponse:
+) -> PaginatedIndicators | JSONResponse | StreamingResponse:
     """Return recent rows from the fact table.
 
     - Filtering: `indicator_code` (repeatable), `source_id` (repeatable),
@@ -81,7 +93,40 @@ def top_indicators(
     - Pagination: `page` and `page_size`, or cursor-based `cursor` param.
     - Output: `format=json|csv` (default JSON).
     """
-    engine = get_engine()
+    normalized_format = format.lower()
+    if normalized_format not in {"json", "csv"}:
+        return _problem_response("format must be either 'json' or 'csv'")
+
+    start_period = None
+    if start_date:
+        try:
+            start_period = dt.date.fromisoformat(start_date)
+        except ValueError:
+            return _problem_response("start_date must use ISO format YYYY-MM-DD")
+
+    end_period = None
+    if end_date:
+        try:
+            end_period = dt.date.fromisoformat(end_date)
+        except ValueError:
+            return _problem_response("end_date must use ISO format YYYY-MM-DD")
+
+    if start_period and end_period and start_period > end_period:
+        return _problem_response("start_date must be on or before end_date")
+
+    cursor_filters = {
+        "indicator_code": sorted(set(indicator_code or [])),
+        "source_id": sorted(set(source_id or [])),
+        "indicator_name": indicator_name,
+        "start_date": start_period.isoformat() if start_period else None,
+        "end_date": end_period.isoformat() if end_period else None,
+    }
+    cursor_query = json.dumps(
+        {"filters": cursor_filters, "page_size": page_size},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    cursor_query_hash = hashlib.sha256(cursor_query.encode()).hexdigest()
 
     base_sql = (
         "SELECT indicator_code, indicator_name, period_date, value, unit, source_id "
@@ -106,24 +151,13 @@ def top_indicators(
         conditions.append("indicator_name ILIKE :indicator_name")
         params["indicator_name"] = f"%{indicator_name}%"
 
-    # date filters (expect ISO YYYY-MM-DD)
-    if start_date:
-        try:
-            sd = dt.date.fromisoformat(start_date)
-        except ValueError:
-            sd = None
-        if sd:
-            conditions.append("period_date >= :start_date")
-            params["start_date"] = sd
+    if start_period:
+        conditions.append("period_date >= :start_date")
+        params["start_date"] = start_period
 
-    if end_date:
-        try:
-            ed = dt.date.fromisoformat(end_date)
-        except ValueError:
-            ed = None
-        if ed:
-            conditions.append("period_date <= :end_date")
-            params["end_date"] = ed
+    if end_period:
+        conditions.append("period_date <= :end_date")
+        params["end_date"] = end_period
 
     # pagination: default page-based
     offset = (page - 1) * page_size
@@ -131,25 +165,31 @@ def top_indicators(
     params["limit"] = page_size
     params["offset"] = offset
 
-    # deterministic ordering: period_date DESC, indicator_code DESC, ingested_at DESC
-    order_sql = " ORDER BY period_date DESC, indicator_code DESC, ingested_at DESC"
+    order_sql = " ORDER BY period_date DESC, indicator_code DESC, source_id DESC"
 
-    # decode cursor if present: cursor is signed and contains (period_date, indicator_code, ingested_at)
-    if cursor:
+    # source_id completes the unique natural key after period_date and indicator_code.
+    if cursor is not None:
         try:
             decoded = decode_cursor(cursor)
-            # expect {'period_date': 'YYYY-MM-DD', 'indicator_code': 'code', 'ingested_at': 'ISO'}
+            cursor_date = dt.date.fromisoformat(decoded["period_date"])
+            cursor_code = decoded["indicator_code"]
+            cursor_source = decoded["source_id"]
+            if decoded.get("query_hash") != cursor_query_hash:
+                raise InvalidCursor("cursor does not match filters or page_size")
+            if not isinstance(cursor_code, str) or not isinstance(cursor_source, str):
+                raise InvalidCursor("cursor ordering fields are invalid")
             conditions.append(
-                "(period_date < :cursor_date OR (period_date = :cursor_date AND (indicator_code < :cursor_code OR (indicator_code = :cursor_code AND ingested_at < :cursor_ingested))))"
+                "(period_date, indicator_code, source_id) "
+                "< (:cursor_date, :cursor_code, :cursor_source)"
             )
-            params["cursor_date"] = decoded.get("period_date")
-            params["cursor_code"] = decoded.get("indicator_code")
-            params["cursor_ingested"] = decoded.get("ingested_at")
-            # when using cursor, reset offset to 0
+            params["cursor_date"] = cursor_date
+            params["cursor_code"] = cursor_code
+            params["cursor_source"] = cursor_source
             params["offset"] = 0
-        except InvalidCursor:
-            # ignore invalid/expired cursor and fall back to page-based
-            cursor = None
+        except (InvalidCursor, KeyError, TypeError, ValueError) as exc:
+            return _problem_response(f"Invalid cursor: {exc}")
+
+    engine = get_engine()
 
     where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
 
@@ -175,8 +215,8 @@ def top_indicators(
             r["period_date"] = pd.isoformat()
 
     meta = {
-        "page": page if not cursor else None,
-        "page_size": page_size if not cursor else None,
+        "page": page if cursor is None else None,
+        "page_size": page_size if cursor is None else None,
         "total": total,
         "next_cursor": None,
         "prev_cursor": None,
@@ -216,12 +256,14 @@ def top_indicators(
         next_cursor = encode_cursor({
             "period_date": last["period_date"],
             "indicator_code": last["indicator_code"],
-            "ingested_at": last.get("ingested_at"),
+            "source_id": last["source_id"],
+            "query_hash": cursor_query_hash,
         })
         prev_cursor = encode_cursor({
             "period_date": first["period_date"],
             "indicator_code": first["indicator_code"],
-            "ingested_at": first.get("ingested_at"),
+            "source_id": first["source_id"],
+            "query_hash": cursor_query_hash,
         })
         # a simple heuristic: if total > page*page_size then there are more pages
         has_more = total > page * page_size
@@ -241,7 +283,7 @@ def top_indicators(
             prev_url = f"/indicators/top?cursor={prev_cursor}&page_size={page_size}"
         link_parts.append(f"<{prev_url}>; rel=\"prev\"")
 
-    if format.lower() == "csv":
+    if normalized_format == "csv":
         # Stream CSV directly from DB to avoid building large in-memory strings
         fieldnames = ["indicator_code", "indicator_name", "period_date", "value", "unit", "source_id"]
 
